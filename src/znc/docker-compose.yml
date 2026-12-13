@@ -1,0 +1,190 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # ZNC 1.10.3 is an advanced IRC
+    # network bouncer: it stays
+    # connected to the IRC networks
+    # you configure while your IRC
+    # clients disconnect and reconnect,
+    # and it buffers channel history.
+    # Packaged unmodified from the
+    # Docker Official Image znc:1.10.3
+    # (version-pinned for amd64 and
+    # arm64, verified from the Docker
+    # Hub API), not latest. Licence:
+    # Apache-2.0 (upstream LICENSE
+    # bundled verbatim as
+    # upstream-LICENSE.txt). The ZNC
+    # name is not used to endorse this
+    # package. One listener on port
+    # 19069 serves both IRC clients
+    # and the webadmin interface at
+    # http://<NAS>:19069/ .
+    image: znc:1.10.3
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # All state (configs/znc.conf with
+    # the password hashes, user and
+    # network settings, channel
+    # buffers and logs) lives in the
+    # app data folder on the NAS,
+    # mounted at the image's own
+    # /znc-data volume path; no
+    # external database is needed.
+    # Back this folder up and keep it
+    # private: it holds your IRC
+    # credentials for the networks you
+    # add. Deleting it resets ZNC to
+    # a fresh first-run setup.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/znc-data
+    # Single published port: 19069 is
+    # both the IRC listener and the
+    # webadmin HTTP interface (the
+    # listener is configured with
+    # AllowIRC and AllowWeb). It is
+    # plain, unencrypted TCP/HTTP, so
+    # passwords and chat cross your
+    # LAN in clear text. Keep port
+    # 19069 on a trusted LAN only,
+    # never expose it directly to the
+    # internet or through port
+    # forwarding, and reach it from
+    # outside only through a VPN. You
+    # can later switch the listener to
+    # SSL in webadmin after placing a
+    # znc.pem certificate in the app
+    # data folder.
+    ports:
+      - "19069:19069"
+    # No secret is written in this
+    # file. On first start the wrapper
+    # below generates a random admin
+    # password, stores only its
+    # Argon2id hash (made by ZNC's own
+    # --makepass) in znc.conf, and
+    # writes the password itself to
+    # initial-password.txt in the app
+    # data folder with mode 600; it is
+    # never printed to the container
+    # log. Read that file, log in to
+    # webadmin as user "admin", change
+    # the password, then delete the
+    # file.
+    # Third-party communication: ZNC
+    # connects out to the IRC networks
+    # you configure in webadmin
+    # (typically TCP 6697 with TLS or
+    # 6667 plain, chosen by you) and
+    # relays your nickname, ident,
+    # channel joins and messages to
+    # them; that is the purpose of a
+    # bouncer. No other third-party
+    # API is called and no telemetry
+    # or update check is sent.
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - HOME=/znc-data
+      - no_proxy=127.0.0.1,localhost
+    # Runs as the unprivileged znc
+    # user from the first process
+    # (uid 100, gid 101, the znc user
+    # and group in the upstream image
+    # definition); there is no root
+    # phase and the upstream
+    # entrypoint's root chown/su-exec
+    # step is bypassed. Its only
+    # writes are inside the app data
+    # folder above. No privileged
+    # mode, host networking or
+    # devices are used.
+    user: "100:101"
+    # First-run setup without the
+    # interactive --makeconf: if no
+    # config exists yet, generate the
+    # random admin password described
+    # above and write a minimal
+    # znc.conf (single listener on
+    # 19069 for IRC and webadmin, the
+    # webadmin global module, and one
+    # admin user with chansaver and
+    # controlpanel). On later starts
+    # the existing config is used
+    # unchanged, so networks and
+    # settings added in webadmin
+    # persist. Then exec ZNC in the
+    # foreground under tini, the same
+    # launch the upstream entrypoint
+    # performs after its root step.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        umask 077
+        mkdir -p /znc-data/configs
+        if [ ! -f /znc-data/configs/znc.conf ]; then
+          pw=$$(head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          printf '%s\n' "$$pw" > /znc-data/initial-password.txt
+          chmod 600 /znc-data/initial-password.txt
+          pass=$$(printf '%s\n%s\n' "$$pw" "$$pw" | /opt/znc/bin/znc --makepass | sed -n '/<Pass/,/<\/Pass>/p')
+          cat > /znc-data/configs/znc.conf <<EOF
+        Version = 1.10.3
+        <Listener listener0>
+        	Port = 19069
+        	IPv4 = true
+        	IPv6 = false
+        	SSL = false
+        	AllowIRC = true
+        	AllowWeb = true
+        	URIPrefix = /
+        </Listener>
+        LoadModule = webadmin
+        <User admin>
+        	Admin = true
+        	Nick = admin
+        	AltNick = admin_
+        	Ident = admin
+        	RealName = admin
+        	LoadModule = chansaver
+        	LoadModule = controlpanel
+        $$pass
+        </User>
+        EOF
+          chmod 600 /znc-data/configs/znc.conf
+          unset pw pass
+        fi
+        exec /sbin/tini -- /opt/znc/bin/znc --foreground --datadir /znc-data
+    # Real probe with the image's own
+    # busybox wget: fetch the webadmin
+    # front page from the listener
+    # inside the container and require
+    # an HTTP success response.
+    # Verified live against the
+    # running server.
+    healthcheck:
+      test:
+        - CMD
+        - /usr/bin/wget
+        - -q
+        - -O
+        - /dev/null
+        - http://127.0.0.1:19069/
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    # Third-party API disclosure: ZNC
+    # connects out only to the IRC
+    # networks the user configures,
+    # relaying nickname, ident, joins
+    # and messages to them; no other
+    # third-party API, telemetry or
+    # update check. Port 19069 is
+    # plain unencrypted IRC/HTTP for
+    # a trusted LAN only.
+
+x-app-meta:
+  web:
+    port: 19069
+    protocol: http
